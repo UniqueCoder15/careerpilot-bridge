@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
+import { createRateLimiter } from '../src/middleware/rateLimiter.js';
 
 // Setup test environment variables
 config.BRIDGE_API_KEY = 'test-bridge-secret-key-12345';
@@ -12,9 +13,15 @@ config.ORCHESTRATOR_AUTH_HEADER = 'X-Custom-Orch-Auth';
 config.ALLOWED_ORIGINS = ['http://localhost:5173', 'https://app.careerpilot.example'];
 config.UPSTREAM_TIMEOUT_MS = 2000;
 
+// Create test rate limiter (10 requests/minute)
+const testRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 10
+});
+
 // Helper to start the Express app on an ephemeral port
 async function startAppServer() {
-  const app = createApp();
+  const app = createApp({ rateLimiter: testRateLimiter });
   return new Promise((resolve) => {
     const server = app.listen(0, '127.0.0.1', () => {
       const port = server.address().port;
@@ -52,6 +59,11 @@ test('CareerPilot Secure Backend Bridge Test Suite', async (t) => {
 
   t.after(async () => {
     await new Promise((resolve) => appServer.close(resolve));
+  });
+
+  // Reset rate limiter counts before each test
+  t.beforeEach(() => {
+    testRateLimiter.reset();
   });
 
   // --- 1. Health Route ---
@@ -174,15 +186,38 @@ test('CareerPilot Secure Backend Bridge Test Suite', async (t) => {
     assert.equal(body.message, 'Malformed JSON payload');
   });
 
-  // --- 5. CORS Validation ---
-  await t.test('CORS blocks origins not in ALLOWED_ORIGINS', async () => {
+  // --- 5. CORS Validation & Preflight ---
+  await t.test('CORS blocks origins not in ALLOWED_ORIGINS (POST)', async () => {
     const res = await fetch(`${baseUrl}/health`, {
       headers: { Origin: 'https://malicious-site.example' }
     });
     assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error, 'Forbidden');
   });
 
-  await t.test('CORS allows origins in ALLOWED_ORIGINS and sets proper headers', async () => {
+  await t.test('CORS blocks origins not in ALLOWED_ORIGINS (OPTIONS preflight)', async () => {
+    const res = await fetch(`${baseUrl}/api/job-intake`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://unauthorized-domain.com' }
+    });
+    assert.equal(res.status, 403);
+  });
+
+  await t.test('CORS handles OPTIONS preflight for allowed origin (204)', async () => {
+    const res = await fetch(`${baseUrl}/api/job-intake`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:5173' }
+    });
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+    assert.match(res.headers.get('access-control-allow-methods'), /GET, POST, OPTIONS/);
+    assert.match(res.headers.get('access-control-allow-headers'), /X-Bridge-Key/);
+    assert.match(res.headers.get('access-control-allow-headers'), /Authorization/);
+    assert.notEqual(res.headers.get('access-control-allow-origin'), '*');
+  });
+
+  await t.test('CORS allows origins in ALLOWED_ORIGINS and sets proper headers on GET', async () => {
     const res = await fetch(`${baseUrl}/health`, {
       headers: { Origin: 'http://localhost:5173' }
     });
@@ -191,7 +226,86 @@ test('CareerPilot Secure Backend Bridge Test Suite', async (t) => {
     assert.notEqual(res.headers.get('access-control-allow-origin'), '*');
   });
 
-  // --- 6. Successful Forwarding to Upstream n8n ---
+  // --- 6. In-Memory Rate Limiting ---
+  await t.test('Rate limiting enforces 10 req/min and returns 429 on the 11th request', async () => {
+    testRateLimiter.reset();
+
+    // Send 10 consecutive requests (valid or invalid body, before hitting limit)
+    for (let i = 1; i <= 10; i++) {
+      const res = await fetch(`${baseUrl}/api/job-intake`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Bridge-Key': config.BRIDGE_API_KEY
+        },
+        body: JSON.stringify({ jobTitle: 'Test', jobDescription: 'Test' })
+      });
+
+      assert.notEqual(res.status, 429, `Request ${i} should not be rate limited`);
+      assert.equal(res.headers.get('ratelimit-limit'), '10');
+      assert.equal(res.headers.get('ratelimit-remaining'), String(10 - i));
+    }
+
+    // 11th request MUST be rejected with HTTP 429 Too Many Requests
+    const resExceeded = await fetch(`${baseUrl}/api/job-intake`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bridge-Key': config.BRIDGE_API_KEY
+      },
+      body: JSON.stringify({ jobTitle: 'Test', jobDescription: 'Test' })
+    });
+
+    assert.equal(resExceeded.status, 429);
+    const bodyExceeded = await resExceeded.json();
+    assert.equal(bodyExceeded.error, 'Too Many Requests');
+    assert.match(bodyExceeded.message, /Rate limit exceeded/);
+    assert.ok(resExceeded.headers.get('retry-after'));
+    assert.equal(resExceeded.headers.get('ratelimit-remaining'), '0');
+
+    // Resetting rate limiter restores access
+    testRateLimiter.reset();
+    const resRecovered = await fetch(`${baseUrl}/api/job-intake`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bridge-Key': config.BRIDGE_API_KEY
+      },
+      body: JSON.stringify({ jobTitle: 'Test', jobDescription: 'Test' })
+    });
+    assert.notEqual(resRecovered.status, 429);
+  });
+
+  await t.test('Rate limiting also protects /api/orchestrator', async () => {
+    testRateLimiter.reset();
+
+    for (let i = 1; i <= 10; i++) {
+      const res = await fetch(`${baseUrl}/api/orchestrator`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Bridge-Key': config.BRIDGE_API_KEY
+        },
+        body: JSON.stringify({ task: 'job_discovery' })
+      });
+      assert.notEqual(res.status, 429);
+    }
+
+    const resBlocked = await fetch(`${baseUrl}/api/orchestrator`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bridge-Key': config.BRIDGE_API_KEY
+      },
+      body: JSON.stringify({ task: 'job_discovery' })
+    });
+
+    assert.equal(resBlocked.status, 429);
+    const bodyBlocked = await resBlocked.json();
+    assert.equal(bodyBlocked.error, 'Too Many Requests');
+  });
+
+  // --- 7. Successful Forwarding to Upstream n8n ---
   await t.test('POST /api/job-intake forwards to n8n webhook with X-CareerPilot-Key', async () => {
     let capturedHeaders = null;
     let capturedBody = null;
@@ -304,7 +418,7 @@ test('CareerPilot Secure Backend Bridge Test Suite', async (t) => {
     }
   });
 
-  // --- 7. Upstream Failure & Timeout Handling ---
+  // --- 8. Upstream Failure & Timeout Handling ---
   await t.test('Upstream 500 from n8n returns 502 Bad Gateway without crashing', async () => {
     const mockN8n = await createMockN8nServer((req, res) => {
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -385,4 +499,3 @@ test('CareerPilot Secure Backend Bridge Test Suite', async (t) => {
     }
   });
 });
-
