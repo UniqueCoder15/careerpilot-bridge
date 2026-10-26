@@ -1,4 +1,4 @@
-# CareerPilot Secure Backend Bridge — ₹0 MVP
+# CareerPilot Secure Backend Bridge
 
 A lightweight, production-conscious Node.js backend bridge for the **CareerPilot** multi-agent application.
 
