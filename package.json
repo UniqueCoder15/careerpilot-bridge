@@ -1,0 +1,29 @@
+{
+  "name": "careerpilot-bridge",
+  "version": "1.0.0",
+  "description": "Secure Node.js backend bridge for CareerPilot multi-agent workflows",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test test/**/*.test.js"
+  },
+  "keywords": [
+    "careerpilot",
+    "bridge",
+    "n8n",
+    "agentic-ai",
+    "express"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
